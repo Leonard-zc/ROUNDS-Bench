@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+title: ROUNDS-Bench
+message: "If you use this software, please cite it."
+authors:
+  - name: ROUNDS-Bench Authors
+date-released: 2026-01-26
+version: 0.1.0
+license: MIT
