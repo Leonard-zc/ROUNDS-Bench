@@ -1,21 +1,14 @@
 # Datasets
 
-This directory contains ROUNDS-Bench data files and preprocessing scripts.
+The benchmark draws from four case sources identified in the manuscript.
 
-## Sources and Licenses
-Before open-sourcing, add:
-- Dataset names and original sources
-- License terms (redistribution allowed or not)
-- Required citations/acknowledgements
+| File | Source |
+| --- | --- |
+| MedQA.jsonl | MedQA |
+| MedMCQA.jsonl | MedMCQA |
+| MedFound.jsonl | MedDX-Bench public test subset (MedFound) |
+| MedCase.jsonl | MedCaseReasoning |
 
-> WARNING: If redistribution is not permitted, remove the data files and keep only scripts/instructions.
+Refer to the original sources for their terms and citations.
 
-## Files (examples)
-- `MedQA.jsonl`
-- `MedMCQA.jsonl`
-- `MedFound.jsonl`
-- `MedCase.jsonl`
-
-## Preprocessing
-- `format.py`: format English question banks into structured medical records
-- `filter_diagnosis_questions.py`: filter diagnosis-type questions
+The preprocessing commands in the [repository README](../README.md) filter diagnosis questions and format them as structured case records. The task and scoring commands use those records as JSONL, with one unique patient ID per row.

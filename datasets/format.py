@@ -1,18 +1,17 @@
-import json
-import re
-import logging
 import argparse
+import logging
 import os
-from tqdm import tqdm
+import re
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 from openai import OpenAI
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
-from collections import defaultdict
+from tqdm import tqdm
+
+from exam_records import exam_fields, read_jsonl, write_jsonl
 
 
-def setup_logging():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-    return logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
 def clean_think_tags(text):
@@ -20,12 +19,7 @@ def clean_think_tags(text):
 
 
 def process_patient_record(patient_data, client, model, index):
-    question_text = patient_data.get("question_en", "")  # Use English version
-    if not question_text:
-        return None
-
-    answer_letter = patient_data.get("answer", "").strip().upper()
-    diagnosis = patient_data.get("option_en", {}).get(answer_letter, "") if answer_letter else ""
+    question_text, diagnosis = exam_fields(patient_data)
 
     prompt = f"""Please convert the following clinical vignette or case into a structured medical record. 
 Do NOT include any diagnosis results. Fill "None" for missing fields. The text may be a clinical note or exam question.
@@ -82,13 +76,16 @@ Repeat back only the structured output.
         )
         if not response.choices:
             raise ValueError("Empty response from API")
-        formatted_record = clean_think_tags(response.choices[0].message.content)
+        content = response.choices[0].message.content
+        formatted_record = clean_think_tags(content) if isinstance(content, str) else ""
+        if not formatted_record:
+            raise ValueError("The formatter returned no text.")
     except Exception as e:
         logger.error(f"Error processing patient record: {str(e)}")
         return None
 
-    return {
-        "patient_id": f"CMB_{index + 1}",
+    record = {
+        "patient_id": patient_data.get("patient_id", f"CMB_{index + 1}"),
         "formatted_record": formatted_record,
         "original_text": question_text,
         "primary_diagnosis": diagnosis,
@@ -98,6 +95,9 @@ Repeat back only the structured output.
             "exam_class": patient_data.get("exam_class", "")
         }
     }
+    if "category" in patient_data:
+        record["category"] = patient_data["category"]
+    return record
 
 
 def validate_record(formatted_record, original_text, client, model, max_retries=5):
@@ -147,7 +147,8 @@ Answer only with **yes** (fully valid) or **no** (any fabrication, omission, or 
                 temperature=0.5,
                 max_tokens=10
             )
-            result = response.choices[0].message.content.strip().lower() if response.choices else ""
+            content = response.choices[0].message.content if response.choices else None
+            result = content.strip().lower() if isinstance(content, str) else ""
             if result == "yes":
                 return True
             else:
@@ -158,91 +159,64 @@ Answer only with **yes** (fully valid) or **no** (any fabrication, omission, or 
     logger.error("Validation failed after max retries.")
     return False
 
-
-def save_record(record, output_file, lock, validated=True):
-    output = {
-        "patient_id": record.get("patient_id", ""),
-        "formatted_record": record.get("formatted_record", ""),
-        "primary_diagnosis": record.get("primary_diagnosis", ""),
-        "original_text": record.get("original_text", ""),
-        "validated": validated,
-        "exam_meta": record.get("exam_meta", {})
-    }
-    with lock:
-        with open(output_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(output, ensure_ascii=False) + "\n")
-
-
-def process_and_save(index, record, client, output_file, lock, model, stats, stats_lock):
-    retries = 0
-    max_retries = 5
-    while retries < max_retries:
-        processed_record = process_patient_record(record, client, model, index)
-        if not processed_record:
-            retries += 1
+def format_record(index, record, client, model):
+    latest = None
+    for _ in range(5):
+        candidate = process_patient_record(record, client, model, index)
+        if candidate is None:
             continue
+        latest = candidate
+        if validate_record(candidate["formatted_record"], candidate["original_text"], client, model):
+            return {**candidate, "validated": True}
+    if latest is None:
+        raise RuntimeError(f"Could not format input record {index + 1}.")
+    logger.warning("Record %s did not pass validation.", index + 1)
+    return {**latest, "validated": False}
 
-        if validate_record(processed_record["formatted_record"], processed_record["original_text"], client, model):
-            save_record(processed_record, output_file, lock, validated=True)
-            with stats_lock:
-                stats["validated"] += 1
-            return
-        else:
-            retries += 1
 
-    logger.warning(f"Record {index + 1} failed validation. Saving with warning flag.")
-    processed_record["formatted_record"] += "\n\n[⚠️ WARNING: Failed validation after multiple attempts]"
-    save_record(processed_record, output_file, lock, validated=False)
-    with stats_lock:
-        stats["failed"] += 1
-
-# Example:
-# python format.py -i datasets/single_choice_questions_en.jsonl -s datasets/CMB_records_en.jsonl --model_name qwen2.5:32b-instruct
 def main():
-    parser = argparse.ArgumentParser(description="Process question-answer based medical records from JSONL.")
-    parser.add_argument('--input', '-i', required=True, help="输入 JSONL 文件路径")
-    parser.add_argument('--save', '-s', required=True, help="输出 JSONL 文件路径")
-    parser.add_argument('--total', type=int, default=10, help="线程数，默认值为 10")
-    parser.add_argument('--port', '-p', default='11434', help="API 端口，默认值为 '11434' (仅当未提供 --base_url 时生效)")
+    parser = argparse.ArgumentParser(description="Format questions as case records.")
+    parser.add_argument('--input', '-i', required=True, help="Input JSONL file")
+    parser.add_argument('--save', '-s', required=True, help="Output JSONL file")
+    parser.add_argument('--total', type=int, default=10, help="Worker threads (default: 10)")
+    parser.add_argument('--port', '-p', default='11434', help="Local API port (default: 11434)")
     parser.add_argument('--base_url', default=os.getenv("OPENAI_BASE_URL", ""), help="OpenAI-compatible base URL (overrides --port)")
     parser.add_argument('--api_key', default=os.getenv("OPENAI_API_KEY", ""), help="API key (if required by provider)")
-    parser.add_argument('--model_name', required=True, help="模型名称")
+    parser.add_argument('--model_name', required=True, help="Model name")
     args = parser.parse_args()
 
-    try:
-        base_url = args.base_url or f"http://localhost:{args.port}/v1"
-        client = OpenAI(base_url=base_url, api_key=args.api_key)
+    if Path(args.input).resolve() == Path(args.save).resolve():
+        parser.error("Use a different path for the output JSONL file.")
+    if args.total < 1:
+        parser.error("--total must be at least 1.")
 
-        with open(args.input, "r", encoding="utf-8") as f:
-            data = [json.loads(line) for line in f]
+    records = read_jsonl(args.input)
+    seen = set()
+    for index, record in enumerate(records):
+        exam_fields(record)
+        patient_id = record.get("patient_id", f"CMB_{index + 1}")
+        if type(patient_id) not in (int, str) or not str(patient_id).strip():
+            raise ValueError(f"Invalid patient_id for input record {index + 1}.")
+        key = str(patient_id)
+        if key in seen:
+            raise ValueError(f"Duplicate patient_id {key!r}.")
+        seen.add(key)
 
-        output_dir = os.path.dirname(args.save)
-        if output_dir:
-            os.makedirs(output_dir, exist_ok=True)
+    base_url = args.base_url or f"http://localhost:{args.port}/v1"
+    client = OpenAI(base_url=base_url, api_key=args.api_key)
 
-        write_lock = Lock()
-        stats_lock = Lock()
-        stats = defaultdict(int)
+    def format_entry(entry):
+        index, record = entry
+        return format_record(index, record, client, args.model_name)
 
-        with ThreadPoolExecutor(max_workers=args.total) as executor:
-            futures = [
-                executor.submit(
-                    process_and_save, idx, record, client, args.save, write_lock, args.model_name, stats, stats_lock
-                )
-                for idx, record in enumerate(data)
-            ]
-            for _ in tqdm(as_completed(futures), total=len(futures), desc="Processing records"):
-                pass
+    with ThreadPoolExecutor(max_workers=args.total) as executor:
+        formatted = list(tqdm(executor.map(format_entry, enumerate(records)), total=len(records), desc="Formatting"))
 
-        logger.info("Processing completed successfully.")
-        logger.info(f"Validated records: {stats['validated']}")
-        logger.info(f"Failed validations: {stats['failed']}")
-        logger.info(f"Total records: {len(data)}")
-
-    except Exception as e:
-        logger.error(f"Error occurred during processing: {str(e)}")
+    write_jsonl(args.save, formatted)
+    validated = sum(record["validated"] for record in formatted)
+    logger.info("Saved %s records. %s passed validation.", len(formatted), validated)
 
 
 if __name__ == "__main__":
-    logger = setup_logging()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     main()
