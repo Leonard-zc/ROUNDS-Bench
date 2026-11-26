@@ -1,124 +1,122 @@
-import os
-import json
 import argparse
-from collections import defaultdict, Counter
-from tqdm import tqdm
+import json
+from collections import Counter, defaultdict
+from pathlib import Path
 
-def load_jsonl(file_path, key_field):
-    data = {}
-    with open(file_path, "r", encoding="utf-8") as f:
-        for line in f:
-            record = json.loads(line.strip())
-            if key_field in record:
-                data[record[key_field]] = record
-    return data
+from scoring import index_rows, read_jsonl
+
+
+CATEGORIES = (
+    "Gastro-Hepatobiliary System",
+    "Neurological System",
+    "Infectious Diseases",
+    "Metabolic, Renal & Genitourinary",
+    "Cardiovascular System",
+    "Respiratory System",
+)
+
+METRICS = {
+    "exact-acc": ("ExactAcc", ("evaluation_score",)),
+    "strict-eq": ("StrictEQ", ("evidence_score",)),
+    "fsa": ("FSA", ("evaluation_score", "evidence_score")),
+}
+
+
+def load_scores(path):
+    path = Path(path)
+    if path.suffix == ".json":
+        with path.open(encoding="utf-8") as file:
+            records = json.load(file)
+        if isinstance(records, dict):
+            records = records.values()
+        return index_rows(records, path)
+    return index_rows(read_jsonl(path), path)
+
 
 def group_by_pid(pid):
     if pid.isdigit():
         return "Group_MedFound"
-    elif pid.startswith("PMC"):
+    if pid.startswith("PMC"):
         return "Group_MedCase"
-    elif pid.startswith("MedMCQA_"):
+    if pid.startswith("MedMCQA_"):
         return "Group_MedMCQA"
-    elif pid.startswith("MedQA_"):
+    if pid.startswith("MedQA_"):
         return "Group_MedQA"
-    else:
-        return None
+    return "Unclassified"
 
-def process_scores(score_file, category_data):
-    output = []
-    score_data = load_jsonl(score_file, "patient_id")
-    results = defaultdict(lambda: defaultdict(list))
-    global_cat_scores = defaultdict(list)
 
-    for pid, cat_entry in category_data.items():
+def format_summary(label, grades, metric):
+    name, fields = METRICS[metric]
+    if not grades:
+        return f"{label} (n=0): {name} n/a"
+    count = Counter(grades)
+    total = len(grades)
+
+    def rate(grade):
+        return 100 * count[grade] / total
+
+    line = f"{label} (n={total}): {name} {count[2]}/{total} ({rate(2):.2f}%)"
+    if len(fields) == 1:
+        line += f"; grade 1: {count[1]} ({rate(1):.2f}%); grade 0: {count[0]} ({rate(0):.2f}%)"
+    return line
+
+
+def process_scores(score_file, cases, metric="strict-eq"):
+    scores = load_scores(score_file)
+    if scores.keys() - cases.keys():
+        raise ValueError(f"{score_file}: some scored IDs are absent from --category_file.")
+    _, fields = METRICS[metric]
+    overall = []
+    by_source = defaultdict(list)
+    by_category = defaultdict(list)
+    by_source_and_category = defaultdict(lambda: defaultdict(list))
+
+    for pid, score in scores.items():
+        grades = [score.get(field) for field in fields]
+        if any(type(grade) is not int or grade not in (0, 1, 2) for grade in grades):
+            raise ValueError(f"{score_file}: invalid or missing {', '.join(fields)} for patient_id {pid!r}.")
+        grade = grades[0] if len(grades) == 1 else (2 if all(g == 2 for g in grades) else 0)
+        category = cases[pid].get("category") or "Unknown"
+        if category == "Metabolic, Renal & Genitourinary System":
+            category = "Metabolic, Renal & Genitourinary"
         group = group_by_pid(pid)
-        if group is None:
-            continue
-        category = cat_entry.get("category", "Unknown")
-        score_entry = score_data.get(pid)
-        if score_entry and "evidence_score" in score_entry:
-            score = score_entry["evidence_score"]
-        # if score_entry and "evaluation_score" in score_entry:
-        #     score = score_entry["evaluation_score"]
-            results[group][category].append(score)
-            global_cat_scores[category].append(score)
+        overall.append(grade)
+        by_source[group].append(grade)
+        by_category[category].append(grade)
+        by_source_and_category[group][category].append(grade)
 
-    # 全局统计
-    all_scores = []
-    for scores in global_cat_scores.values():
-        all_scores.extend(scores)
-    global_total = len(all_scores)
-    global_counter = Counter(all_scores)
-    output.append("📊 全局统计（所有分组 + 所有分类）:")
-    header = "；".join([f"Score {s}" for s in [2, 1, 0]])
-    values = "；".join([
-        f"{global_counter.get(s, 0)} ({(global_counter.get(s, 0) / global_total * 100):.2f}%)"
-        for s in [2, 1, 0]
-    ])
-    output.append(header)
-    output.append(values)
+    lines = [f"Matched case IDs: {len(overall)}/{len(cases)}", format_summary("All sources", overall, metric)]
+    for group in sorted(by_source):
+        lines.extend(["", format_summary(group, by_source[group], metric)])
+        for category, grades in sorted(by_source_and_category[group].items()):
+            lines.append("  " + format_summary(category, grades, metric))
+    lines.append("\nClinical systems across all sources:")
+    for category in (*CATEGORIES, *sorted(by_category.keys() - set(CATEGORIES))):
+        lines.append("  " + format_summary(category, by_category.get(category, []), metric))
+    return "\n".join(lines)
 
-    # 分组统计
-    for group, categories in results.items():
-        output.append(f"\n=== {group} ===")
-        group_scores = []
-        for scores in categories.values():
-            group_scores.extend(scores)
-        group_total = len(group_scores)
-        group_counter = Counter(group_scores)
-        output.append("📦 Group-level 统计:")
-        header = "；".join([f"Score {s}" for s in [2, 1, 0]])
-        values = "；".join([
-            f"{group_counter.get(s, 0)} ({(group_counter.get(s, 0) / group_total * 100):.2f}%)"
-            for s in [2, 1, 0]
-        ])
-        output.append(header)
-        output.append(values)
-
-    # 分类统计（按指定顺序）
-    output.append("\n📊 全局分类统计（跨分组）:")
-    category_order = [
-        "Gastro-Hepatobiliary System",
-        "Neurological System",
-        "Infectious Diseases",
-        "Metabolic, Renal & Genitourinary System",
-        "Cardiovascular System",
-        "Respiratory System"
-    ]
-    for cat in category_order:
-        scores = global_cat_scores.get(cat, [])
-        total = len(scores)
-        count = Counter(scores)
-        output.append(f"  {cat}:")
-        header = "；".join([f"Score {s}" for s in [2, 1, 0]])
-        values = "；".join([
-            f"{count.get(s, 0)} ({(count.get(s, 0) / total * 100):.2f}%)" if total > 0 else "0 (0.00%)"
-            for s in [2, 1, 0]
-        ])
-        output.append(header)
-        output.append(values)
-
-    return "\n".join(output)
 
 def main():
-    parser = argparse.ArgumentParser(description="Aggregate evidence/correctness scores by dataset category.")
-    parser.add_argument("--folder", required=True, help="Folder containing model result JSON/JSONL files")
-    parser.add_argument("--category_file", required=True, help="Category JSONL file (e.g., ROUNDS-bench.jsonl)")
-    parser.add_argument("--output_file", required=True, help="Output text file path")
+    parser = argparse.ArgumentParser(description="Aggregate per-case scores by source and clinical system.")
+    parser.add_argument("--folder", required=True, help="Folder containing scored JSON/JSONL files")
+    parser.add_argument("--category_file", required=True, help="JSONL file with patient_id and category")
+    parser.add_argument("--output_file", required=True, help="Output text path")
+    parser.add_argument("--metric", choices=tuple(METRICS), default="strict-eq")
     args = parser.parse_args()
 
-    category_data = load_jsonl(args.category_file, "patient_id")
+    cases = index_rows(read_jsonl(args.category_file), args.category_file)
+    output_path = Path(args.output_file)
+    paths = [
+        path for path in sorted(Path(args.folder).iterdir())
+        if path.is_file() and path.suffix in (".json", ".jsonl")
+        and path.resolve() not in {output_path.resolve(), Path(args.category_file).resolve()}
+    ]
+    if not paths:
+        parser.error("--folder contains no scored JSON or JSONL files.")
+    summaries = [f"Model: {path.name}\n{process_scores(path, cases, args.metric)}" for path in paths]
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n\n".join(summaries) + "\n", encoding="utf-8")
 
-    with open(args.output_file, "w", encoding="utf-8") as fout:
-        for fname in sorted(os.listdir(args.folder)):
-            if fname.endswith(".json") or fname.endswith(".jsonl"):
-                model_path = os.path.join(args.folder, fname)
-                fout.write(f"\n\n==========================\nModel: {fname}\n==========================\n")
-                print(f"🔍 正在处理: {fname}")
-                result = process_scores(model_path, category_data)
-                fout.write(result)
-                fout.write("\n")
 
 if __name__ == "__main__":
     main()
