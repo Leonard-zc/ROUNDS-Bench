@@ -1,101 +1,101 @@
 # ROUNDS-Bench
 
-ROUNDS-Bench is a benchmark for medical diagnosis reasoning with two tasks:
-- **Task1 (full-context)**: the model receives a complete structured record and outputs the final diagnosis.
-- **Task2 (active-seeking)**: a doctor model conducts multi-turn interaction with a patient model to request information and reach a diagnosis.
+ROUNDS-Bench evaluates medical diagnostic reasoning in two tasks. Both require one diagnosis and three supporting evidence items.
 
-> WARNING: Research use only. Not for clinical decision making.
-
-## Repository Layout
-```
-ROUNDS-Bench/
-|-- Task1-full-context/          # single-turn diagnosis scripts
-|-- Task2-active-seeking/        # multi-turn diagnosis scripts
-|-- datasets/                    # data files and preprocessing scripts
-|-- eval/                        # evaluation scripts
-|-- README.md
-|-- LICENSE
-|-- CITATION.cff
-|-- CONTRIBUTING.md
-|-- requirements.txt
-|-- .env.example
-`-- .gitignore
-```
+- **Task 1 (full context)** gives the physician model the complete structured case.
+- **Task 2 (active inquiry)** lets the physician model request information from a simulated patient.
 
 ## Setup
+
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-For OpenAI-compatible APIs, set environment variables:
+For API runs, set the key and URL for your OpenAI-compatible provider.
+
 ```bash
-cp .env.example .env
-# edit .env and fill OPENAI_API_KEY / OPENAI_BASE_URL
+export OPENAI_API_KEY="your_api_key"
+export OPENAI_BASE_URL="https://your-provider.example/v1"
 ```
-Optional: set `OPENAI_MODEL` to override default model name in some scripts.
 
 ## Data
-- `datasets/*.jsonl` are example data files.
-- Add sources, licenses, and citations in `datasets/README.md` before open-sourcing.
-- If redistribution is not allowed, remove the data files and keep only scripts/instructions.
 
-## Preprocess
-Format English question banks into structured records:
-```bash
-python datasets/format.py \
-  --input /path/to/input.jsonl \
-  --save /path/to/output.jsonl \
-  --model_name qwen2.5:32b-instruct
-```
+See [datasets/README.md](datasets/README.md) for data sources. The tasks use JSONL with a unique `patient_id` and a `formatted_record` for each case. Scoring requires `primary_diagnosis`, and summaries by clinical system require `category`.
 
-Filter diagnosis-type questions (OpenAI-compatible API):
+### Preparing cases
+
+Use `question_en` or `question` for the question text. Supply `answer` as text or as a key from `option_en` or `options`.
+
 ```bash
 python datasets/filter_diagnosis_questions.py \
-  --input /path/to/input.jsonl \
-  --output /path/to/diagnosis_questions.jsonl \
+  --input questions.jsonl \
+  --output diagnosis_questions.jsonl \
   --model qwen2.5:32b-instruct \
+  --base_url http://localhost:11434/v1
+
+python datasets/format.py \
+  --input diagnosis_questions.jsonl \
+  --save records.jsonl \
+  --model_name qwen2.5:32b-instruct \
   --base_url http://localhost:11434/v1
 ```
 
-## Task1: Full-Context Diagnosis
+Review records marked `"validated": false` before use.
+
+## Running the tasks
+
+Use a separate output file for each model and configuration. To resume a run, repeat the same command with the same output file.
+
+### Task 1
+
 ```bash
 python Task1-full-context/13-Qwen3-8B.py \
-  --model /path/to/model \
-  --input_file /path/to/records.jsonl \
-  --output_file /path/to/results.jsonl
+  --model /path/to/Qwen3-8B \
+  --input_file records.jsonl \
+  --output_file task1.jsonl
 ```
 
-## Task2: Active-Seeking (Multi-turn)
+### Task 2
+
 ```bash
 python Task2-active-seeking/2-chatgpt-4o-mini.py \
-  --patient_model_path /path/to/patient-model \
-  --case_file /path/to/records.jsonl \
-  --output_file /path/to/results.json
+  --patient_model_path /path/to/Qwen2.5-32B-Instruct \
+  --case_file records.jsonl \
+  --output_file task2.json
 ```
 
-For API-based doctor models, set:
-- `OPENAI_API_KEY`
-- `OPENAI_BASE_URL`
+Each encounter allows up to **10 physician replies, including the final diagnosis**. Counting starts after the patient's opening reply. An explicit final diagnosis ends the encounter early.
 
-## Evaluation
+The 10-turn limit applies to new runs with these scripts. The results reported in the paper use archived outputs from earlier runs.
+
+## Scoring
+
+Both tasks use the same scoring criteria. Task 2 scores the last physician reply, including cases that reach the turn limit. Evidence scoring uses the complete case record in both tasks.
+
 ```bash
 python eval/correct_score.py \
-  --model /path/to/judge-model \
-  --input_file /path/to/results.jsonl \
-  --output_file /path/to/scored.jsonl
+  --backend api \
+  --input_file task2.json --case_file records.jsonl \
+  --output_file task2-diagnosis.jsonl
+
+python eval/evidence_score.py \
+  --backend api \
+  --input_file task2-diagnosis.jsonl \
+  --output_file scored/task2.jsonl
+
+python eval/count_results.py \
+  --folder scored --category_file records.jsonl \
+  --metric fsa --output_file fsa.txt
 ```
 
-```bash
-python eval/evidence_score.py \
-  --model /path/to/judge-model \
-  --input_file /path/to/results.jsonl \
-  --output_file /path/to/evidence.jsonl
-```
+For Task 1, use `--input_file task1.jsonl` and omit `--case_file` in the first command. Select `exact-acc`, `strict-eq`, or `fsa` with `--metric`. FSA counts cases that receive grade 2 for both diagnostic accuracy and evidence support.
 
 ## Citation
+
 See `CITATION.cff`.
 
 ## Disclaimer
+
 This project is for research and education only. It does not provide medical advice and must not be used for clinical diagnosis or treatment.
